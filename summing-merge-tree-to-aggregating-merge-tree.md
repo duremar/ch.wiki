@@ -39,6 +39,7 @@ CREATE TABLE count_state (
 
 1. заполняем таблицу count_state состоянием агрегатных функций для степеней двойки
 ```
+insert into count_state select 0, cast([][1] as AggregateFunction(count)); -- или arrayReduce('countState', emptyArrayUInt8())
 insert into count_state select 1,countState() from numbers(1);
 insert into count_state select 2,countState() from numbers(2);
 insert into count_state select 4,countState() from numbers(4);
@@ -82,7 +83,7 @@ SELECT sum(count), countMergeState(state) FROM (
 ) 
 ```
 2. агрегируем таблицу summing merge tree по ключу
-3. раскладываем значение count по степеням двойки
+3. раскладываем значение count по степеням двойки. при этом не забываем про ноль, иначе строка с count=0 при конвертации пропадет. для этого нужна специальная "степень двойки", которая равна нулю и которой соответствует начальное состояние агрегатной функции.
 4. джойним на `count_state`
 5. собираем состояние для вставки в aggregated merge tree
 
@@ -94,7 +95,7 @@ FROM (
     SELECT 
         k, 
         arrayReduce('sumState', [sum(s)]) AS ss, 
-        arrayJoin(bitmaskToArray(sum(c))) AS count
+        arrayJoin(if(sum(c) > 0, bitmaskToArray(sum(c)), [0])) AS count
     FROM su 
     GROUP BY k
 ) 
@@ -106,8 +107,10 @@ GROUP BY k
 
 пусть даны таблицы 
 ```
-CREATE TABLE default.su2
-( 
+drop table su2;
+drop table ag2;
+
+CREATE TABLE default.su2 ( 
     k UInt64,  
     s UInt64,  
     c UInt64,  
@@ -120,19 +123,25 @@ CREATE TABLE default.ag2 (
     c AggregateFunction(count),  
     c2 AggregateFunction(count)
 ) ENGINE = AggregatingMergeTree PARTITION BY tuple() ORDER BY k ;
+
+insert into su2 select number,number,number,number from numbers(20000000);
 ```
 
 тогда последовательная конвертация в `countState` возможна с помощью например вот такого запроса:
 ```
+insert into ag2
 SELECT k, arrayReduce('sumState', [any(s)]), any(c), countMergeState(state) AS c2
 FROM (
-    SELECT k, any(ss) AS s, countMergeState(state) AS c, arrayJoin(bitmaskToArray(any(cc2))) AS count2
+    SELECT k, any(ss) AS s, 
+        countMergeState(state) AS c, 
+        arrayJoin(if(any(cc2) > 0, bitmaskToArray(any(cc2)), [0])) AS count2
     FROM (
-        SELECT k, sum(s) AS ss, arrayJoin(bitmaskToArray(sum(c))) AS count, sum(c2) AS cc2
+        SELECT k, sum(s) AS ss, 
+            arrayJoin(if(sum(c) > 0, bitmaskToArray(sum(c)), [0])) AS count, 
+            sum(c2) AS cc2
         FROM su2 
-        GROUP BY k
-    ) ALL INNER JOIN 
-        count_state USING (count)
+        GROUP BY k ) 
+    ALL INNER JOIN count_state USING (count)
     GROUP BY k
 ) ALL INNER JOIN (
     SELECT count AS count2, state FROM count_state 
@@ -142,10 +151,23 @@ GROUP BY k
 
 если все прошло хорошо, то запрос
 ```
-select * from (
+select count() from (
     select k,sumMerge(s) as ss, countMerge(c) as cc, countMerge(c2) as cc2 from ag2 group by k
 ) all full outer join (
     select k, sum(s) as ss, sum(c) as cc, sum(c2) as cc2 from su2 group by k
 ) using (k,ss,cc,cc2)
 ```
 должен выдать то же количество строк, что и каждый из подзапросов.
+
+можно проследить как растет время исполнения и количество использованной памяти с ростом количества ключей 
+```
+Elapsed: 4.711 sec. Processed 1.00 million rows, 32.07 MB (212.28 thousand rows/s., 6.81 MB/s.)
+Elapsed: 27.001 sec. Processed 5.00 million rows, 160.07 MB (185.18 thousand rows/s., 5.93 MB/s.)
+Elapsed: 58.601 sec. Processed 10.00 million rows, 320.07 MB (170.65 thousand rows/s., 5.46 MB/s.)
+
+Code: 241. DB::Exception: Received from localhost:9000, ::1. DB::Exception: Memory limit (for query) exceeded: would use 14.63 GiB (attempt to allocate chunk of 1073741824 bytes), maximum: 13.97 GiB. 
+0 rows in set. Elapsed: 57.169 sec. Processed 20.00 million rows, 640.07 MB (349.84 thousand rows/s., 11.20 MB/s.) 
+```
+между 10М и 20М строк запрос начинает падать по памяти, это значит что пришло время посмотреть видео: 
+
+https://www.youtube.com/watch?v=F-o-a00R4fc
